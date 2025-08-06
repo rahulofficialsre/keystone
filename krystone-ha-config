@@ -1,0 +1,110 @@
+##HAProxy config like this:
+    backend keystone_backend
+        balance roundrobin
+        option httpchk GET /v3
+        http-check expect status 200
+        server tech-ctrl1 172.20.3.11:5000 check fall 3 rise 2
+        server tech-ctrl2 172.20.3.12:5000 check fall 3 rise 2
+        server tech-ctrl3 172.20.3.13:5000 check fall 3 rise 2
+
+######################################################################################################
+## At Ctrl1 
+Log into MariaDB as root:
+mysql -u root -p -h 172.20.3.10 // VIP or using mysql -u root -p
+#DROP USER IF EXISTS 'keystone'@'%';
+CREATE DATABASE keystone;
+CREATE USER 'keystone'@'%' IDENTIFIED BY 'StrongPassword';
+GRANT ALL PRIVILEGES ON keystone.* TO 'keystone'@'%';
+FLUSH PRIVILEGES;
+
+#Keystone installation at all controller nodes
+apt install keystone
+## At Ctrl1 
+#Configure /etc/keystone/keystone.conf
+      [DEFAULT]
+      admin_token = 
+      log_dir = /var/log/keystone
+      
+      [database]
+      connection = mysql+pymysql://keystone:StrongPassword@172.20.3.10/keystone
+      
+      [token]
+      provider = fernet
+      
+      [cache]
+      backend = oslo_cache.memcache_pool
+      enabled = true
+      memcache_servers = 172.20.3.10:11211
+      
+      [oslo_messaging_rabbit]
+      rabbit_userid = openstack
+      rabbit_password = OPENSTACK_PASS
+      rabbit_hosts = 172.20.3.10
+
+### Initialize Fernet + Credential Keys (only on 1 controller1)
+keystone-manage fernet_setup --keystone-user keystone --keystone-group keystone
+keystone-manage credential_setup --keystone-user keystone --keystone-group keystone
+
+keystone-manage db_sync
+## Bootstrap
+keystone-manage bootstrap \
+  --bootstrap-password admin123 \
+  --bootstrap-admin-url http://172.20.3.10:5000/v3/ \
+  --bootstrap-internal-url http://172.20.3.10:5000/v3/ \
+  --bootstrap-public-url http://172.20.3.10:5000/v3/ \
+  --bootstrap-region-id RegionOne
+
+## From tech-ctrl1, run:
+scp /etc/keystone/keystone.conf tech-ctrl2:/etc/keystone/
+scp /etc/keystone/keystone.conf tech-ctrl3:/etc/keystone/
+
+scp /etc/apache2/sites-available/keystone.conf tech-ctrl2:/etc/apache2/sites-available/
+scp /etc/apache2/sites-available/keystone.conf tech-ctrl3:/etc/apache2/sites-available/
+
+##  Also, make sure the site is enabled:
+ssh tech-ctrl2 'a2ensite keystone.conf'
+ssh tech-ctrl3 'a2ensite keystone.conf'
+
+## Copy Fernet and Credential Keys from tech-ctrl1
+scp -r /etc/keystone/fernet-keys/ tech-ctrl2:/etc/keystone/
+scp -r /etc/keystone/fernet-keys/ tech-ctrl3:/etc/keystone/
+
+scp -r /etc/keystone/credential-keys/ tech-ctrl2:/etc/keystone/
+scp -r /etc/keystone/credential-keys/ tech-ctrl3:/etc/keystone/
+
+## Then on both nodes:
+ssh tech-ctrl2 'chown -R keystone:keystone /etc/keystone'
+ssh tech-ctrl3 'chown -R keystone:keystone /etc/keystone'
+
+## Fix Apache binding on each node
+/etc/apache2/ports.conf
+Listen 172.20.3.11:5000    # on tech-ctrl1
+Listen 172.20.3.12:5000    # on tech-ctrl2
+Listen 172.20.3.13:5000    # on tech-ctrl3
+
+/etc/apache2/sites-available/keystone.conf
+<VirtualHost 172.20.3.11:5000>   # for tech-ctrl1
+<VirtualHost 172.20.3.12:5000>   # for tech-ctrl2
+<VirtualHost 172.20.3.13:5000>   # for tech-ctrl3
+
+systemctl reload haproxy
+
+## Final Tests
+    curl http://172.20.3.11:5000/v3        # Should return Keystone API version
+    curl http://172.20.3.10:5000/v3        # HAProxy VIP must return same
+
+## After that 
+## On tech-ctrl1,tech-ctrl2 and tech-ctrl3, create the file:
+  nano /root/admin-openrc.sh
+    export OS_PROJECT_DOMAIN_NAME=Default
+    export OS_USER_DOMAIN_NAME=Default
+    export OS_PROJECT_NAME=admin
+    export OS_USERNAME=admin
+    export OS_PASSWORD=admin123
+    export OS_AUTH_URL=http://172.20.3.10:5000/v3
+    export OS_IDENTITY_API_VERSION=3
+    export OS_IMAGE_API_VERSION=2
+    export PS1='\u@\h \W(keystone)\$ '
+
+    source /root/admin-openrc.sh
+    openstack user list
